@@ -69,7 +69,36 @@ describe('FixedDecimal Core Library', () => {
       expect(FixedDecimal.of('12.34').abs().toString()).toBe('12.34');
       expect(FixedDecimal.of('12.34').negate().toString()).toBe('-12.34');
       expect(FixedDecimal.of('-12.34').negate().toString()).toBe('12.34');
+      expect(FixedDecimal.of('-1').negate()).toBe(FixedDecimal.ONE);
       expect(FixedDecimal.ZERO.negate()).toBe(FixedDecimal.ZERO);
+    });
+
+    it('supports divMod, mod, and pow', () => {
+      const [q1, r1] = FixedDecimal.of('10.5').divMod('3');
+      expect(q1.toString()).toBe('3');
+      expect(r1.toString()).toBe('1.5');
+
+      const [q2, r2] = FixedDecimal.of('-10.5').divMod('3');
+      expect(q2.toString()).toBe('-3');
+      expect(r2.toString()).toBe('-1.5');
+      expect(FixedDecimal.of('-10.5').mod('3').toString()).toBe('-1.5');
+
+      expect(() => FixedDecimal.of('1').divMod('0')).toThrow(RangeError);
+      expect(FixedDecimal.of('0').pow(0)).toBe(FixedDecimal.ONE);
+      expect(FixedDecimal.of('0').pow(5)).toBe(FixedDecimal.ZERO);
+      expect(FixedDecimal.of('1.1').pow(3).toString()).toBe('1.331');
+      expect(FixedDecimal.of('-2.5').pow(2).toString()).toBe('6.25');
+      expect(() => FixedDecimal.of('2').pow(-1)).toThrow(RangeError);
+    });
+
+    it('enforces MAX_ABS_SCALE DoS bounds while canonicalizing trailing zeros first', () => {
+      expect(FixedDecimal.of('1.000000e-10000').scale).toBe(10_000);
+      expect(FixedDecimal.of('100000e-10004').scale).toBe(9_999);
+      expect(() => FixedDecimal.of('1e-10001')).toThrow(RangeError);
+      expect(() => FixedDecimal.of('1e-6000').mul('1e-6000')).toThrow(RangeError);
+      expect(() => FixedDecimal.of('1').div('3', 10_001)).toThrow(RangeError);
+      expect(() => FixedDecimal.of('0.001').round(-10_000)).toThrow(RangeError);
+      expect(() => FixedDecimal.of('0.01').pow(6000)).toThrow(RangeError);
     });
   });
 
@@ -91,6 +120,17 @@ describe('FixedDecimal Core Library', () => {
       const val = FixedDecimal.of('12.34');
       expect(val.round(5)).toBe(val);
       expect(val.round(2)).toBe(val);
+    });
+
+    it('supports HALF_DOWN and UNNECESSARY rounding modes', () => {
+      expect(FixedDecimal.of('1.235').round(2, RoundingMode.HALF_DOWN).toString()).toBe('1.23');
+      expect(FixedDecimal.of('1.236').round(2, RoundingMode.HALF_DOWN).toString()).toBe('1.24');
+      expect(FixedDecimal.of('-1.235').round(2, RoundingMode.HALF_DOWN).toString()).toBe('-1.23');
+
+      expect(FixedDecimal.of('1.230').round(2, RoundingMode.UNNECESSARY).toString()).toBe('1.23');
+      expect(() => FixedDecimal.of('1.231').round(2, RoundingMode.UNNECESSARY)).toThrow(RangeError);
+      expect(() => FixedDecimal.of('1').div('3', 2, RoundingMode.UNNECESSARY)).toThrow(RangeError);
+      expect(FixedDecimal.of('1').div('4', 2, RoundingMode.UNNECESSARY).toString()).toBe('0.25');
     });
   });
 
@@ -115,6 +155,15 @@ describe('FixedDecimal Core Library', () => {
       expect(FixedDecimal.ZERO.isNegative()).toBe(false);
       expect(FixedDecimal.of('-0.001').isNegative()).toBe(true);
       expect(FixedDecimal.of('0.001').isPositive()).toBe(true);
+
+      expect(FixedDecimal.of('-5').signum()).toBe(-1);
+      expect(FixedDecimal.ZERO.signum()).toBe(0);
+      expect(FixedDecimal.of('5').signum()).toBe(1);
+
+      expect(FixedDecimal.of('150').clamp('0', '100').toString()).toBe('100');
+      expect(FixedDecimal.of('-5').clamp('0', '100').toString()).toBe('0');
+      expect(FixedDecimal.of('42.5').clamp('0', '100').toString()).toBe('42.5');
+      expect(() => FixedDecimal.of('50').clamp('100', '10')).toThrow(RangeError);
     });
   });
 
@@ -131,6 +180,14 @@ describe('FixedDecimal Core Library', () => {
       expect(
         FixedDecimal.of('12345.678').format({ thousandsSeparator: ' ', suffix: ' EUR' }),
       ).toBe('12 345.678 EUR');
+      expect(
+        FixedDecimal.of('1234567.89').format({
+          scale: 2,
+          thousandsSeparator: '.',
+          decimalSeparator: ',',
+          suffix: ' €',
+        }),
+      ).toBe('1.234.567,89 €');
       expect(FixedDecimal.of('1234.5').format({ thousandsSeparator: '' })).toBe('1234.5');
     });
 

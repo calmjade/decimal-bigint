@@ -67,8 +67,7 @@ describe('Java BigDecimal Golden Vectors Cross-Verification', () => {
         case 'pipeline_mul_div_round':
           actual = FixedDecimal.of(vec.a)
             .mul(vec.b)
-            .div(vec.c, 24, RoundingMode.DOWN)
-            .round(vec.scale, vec.mode);
+            .div(vec.c, vec.scale, vec.mode);
           break;
       }
 

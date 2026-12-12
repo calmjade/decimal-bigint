@@ -1,13 +1,24 @@
-import { canonicalize, pow10, roundDiv } from './rounding.js';
+import { canonicalize, MAX_ABS_SCALE, pow10, roundDiv } from './rounding.js';
 import { type DecimalInput, type FormatOptions, RoundingMode } from './types.js';
 
-const MAX_ABS_SCALE = 1_000_000;
 const DECIMAL_RE = /^([+-])?(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
 
 function assertIntegerScale(scale: number): void {
   if (!Number.isInteger(scale) || Math.abs(scale) > MAX_ABS_SCALE) {
     throw new RangeError(`Invalid scale: ${scale}`);
   }
+}
+
+function groupThousands(intPart: string, sep: string): string {
+  if (!sep || intPart.length <= 3) {
+    return intPart;
+  }
+  const firstGroupLen = intPart.length % 3 || 3;
+  const chunks: string[] = [intPart.slice(0, firstGroupLen)];
+  for (let i = firstGroupLen; i < intPart.length; i += 3) {
+    chunks.push(intPart.slice(i, i + 3));
+  }
+  return chunks.join(sep);
 }
 
 function parseDecimalString(raw: string): { coeff: bigint; scale: number } {
@@ -28,16 +39,22 @@ function parseDecimalString(raw: string): { coeff: bigint; scale: number } {
   }
 
   const combined = intDigits + fracDigits;
-  let coeff = BigInt(combined);
-  if (coeff === 0n) {
+  // Strip trailing zeros before checking scale bounds so e.g. "1.000000e-10000" canonicalizes first
+  let end = combined.length;
+  while (end > 0 && combined[end - 1] === '0') {
+    end--;
+  }
+  if (end === 0) {
     return { coeff: 0n, scale: 0 };
   }
+  const strippedTrailingZeros = combined.length - end;
+  let coeff = BigInt(combined.slice(0, end));
   if (sign === '-') {
     coeff = -coeff;
   }
 
-  const scale = fracDigits.length - exp;
-  if (Math.abs(scale) > MAX_ABS_SCALE) {
+  const scale = fracDigits.length - strippedTrailingZeros - exp;
+  if (!Number.isSafeInteger(scale) || Math.abs(scale) > MAX_ABS_SCALE) {
     throw new RangeError(`Scale out of supported range (${scale}) in "${raw}"`);
   }
 
@@ -50,6 +67,9 @@ function align(
 ): [bigint, bigint, number] {
   if (a.scale === b.scale) {
     return [a.coeff, b.coeff, a.scale];
+  }
+  if (Math.abs(a.scale - b.scale) > MAX_ABS_SCALE) {
+    throw new RangeError(`Scale difference exceeds ${MAX_ABS_SCALE}`);
   }
   if (a.scale < b.scale) {
     return [a.coeff * pow10(b.scale - a.scale), b.coeff, b.scale];
@@ -75,6 +95,10 @@ export class FixedDecimal {
   }
 
   private static fromCanonical(coeff: bigint, scale: number): FixedDecimal {
+    if (!Number.isInteger(scale)) {
+      throw new RangeError(`Invalid scale: ${scale}`);
+    }
+    if (coeff === 0n) return FixedDecimal.ZERO;
     const norm = canonicalize(coeff, scale);
     if (norm.coeff === 0n) return FixedDecimal.ZERO;
     if (norm.coeff === 1n && norm.scale === 0) return FixedDecimal.ONE;
@@ -230,6 +254,9 @@ export class FixedDecimal {
     }
 
     const shift = scale + b.scale - this.scale;
+    if (Math.abs(shift) > MAX_ABS_SCALE) {
+      throw new RangeError(`Division scale shift exceeds ${MAX_ABS_SCALE}: ${shift}`);
+    }
     let num = shift >= 0 ? this.coeff * pow10(shift) : this.coeff;
     let den = shift >= 0 ? b.coeff : b.coeff * pow10(-shift);
     if (den < 0n) {
@@ -242,6 +269,60 @@ export class FixedDecimal {
   }
 
   /**
+   * Computes exact integer quotient (`divideToIntegralValue`) and remainder (`this - q * divisor`)
+   * matching `java.math.BigDecimal.divideAndRemainder`.
+   */
+  divMod(divisor: DecimalInput): [FixedDecimal, FixedDecimal] {
+    const b = FixedDecimal.of(divisor);
+    if (b.coeff === 0n) {
+      throw new RangeError('Division by zero');
+    }
+    if (this.coeff === 0n) {
+      return [FixedDecimal.ZERO, FixedDecimal.ZERO];
+    }
+    const [ca, cb, scale] = align(this, b);
+    const q = ca / cb;
+    const r = ca % cb;
+    return [FixedDecimal.fromCanonical(q, 0), FixedDecimal.fromCanonical(r, scale)];
+  }
+
+  /**
+   * Computes exact remainder of `this / divisor` (`this.divMod(divisor)[1]`).
+   */
+  mod(divisor: DecimalInput): FixedDecimal {
+    return this.divMod(divisor)[1];
+  }
+
+  /**
+   * Raises `this` to a non-negative integer `exponent` (`BigDecimal.pow`).
+   */
+  pow(exponent: number): FixedDecimal {
+    if (!Number.isInteger(exponent) || exponent < 0 || exponent > MAX_ABS_SCALE) {
+      throw new RangeError(
+        `Exponent must be a non-negative integer <= ${MAX_ABS_SCALE}, got ${exponent}`,
+      );
+    }
+    if (exponent === 0) {
+      return FixedDecimal.ONE;
+    }
+    if (this.coeff === 0n) {
+      return FixedDecimal.ZERO;
+    }
+    if (exponent === 1) {
+      return this;
+    }
+    const nextScale = this.scale * exponent;
+    if (nextScale > MAX_ABS_SCALE) {
+      throw new RangeError(`Resulting scale exceeds ${MAX_ABS_SCALE}: ${nextScale}`);
+    }
+    const absDigits = (this.coeff < 0n ? -this.coeff : this.coeff).toString().length;
+    if (absDigits * exponent > MAX_ABS_SCALE * 10) {
+      throw new RangeError(`Resulting precision exceeds supported limit (${absDigits * exponent} digits)`);
+    }
+    return FixedDecimal.fromCanonical(this.coeff ** BigInt(exponent), nextScale);
+  }
+
+  /**
    * Rounds this value to `scale` decimal places (supports negative `scale` such as `-2`
    * for hundred-unit rounding) using `mode` (default `RoundingMode.HALF_UP`).
    */
@@ -251,8 +332,30 @@ export class FixedDecimal {
     if (diff <= 0 || this.coeff === 0n) {
       return this;
     }
+    if (diff > MAX_ABS_SCALE) {
+      throw new RangeError(`Rounding scale difference exceeds ${MAX_ABS_SCALE}: ${diff}`);
+    }
     const rounded = roundDiv(this.coeff, pow10(diff), mode);
     return FixedDecimal.fromCanonical(rounded, scale);
+  }
+
+  /** Returns `-1`, `0`, or `1` indicating sign (`BigDecimal.signum`). */
+  signum(): -1 | 0 | 1 {
+    if (this.coeff > 0n) return 1;
+    if (this.coeff < 0n) return -1;
+    return 0;
+  }
+
+  /** Clamps `this` to the inclusive range `[min, max]`. Throws `RangeError` if `min > max`. */
+  clamp(min: DecimalInput, max: DecimalInput): FixedDecimal {
+    const low = FixedDecimal.of(min);
+    const high = FixedDecimal.of(max);
+    if (low.gt(high)) {
+      throw new RangeError(`Invalid clamp range: min (${low.toString()}) > max (${high.toString()})`);
+    }
+    if (this.lt(low)) return low;
+    if (this.gt(high)) return high;
+    return this;
   }
 
   /** Returns `|this|`. */
@@ -263,6 +366,7 @@ export class FixedDecimal {
   /** Returns `-this`. */
   negate(): FixedDecimal {
     if (this.coeff === 0n) return FixedDecimal.ZERO;
+    if (this.coeff === -1n && this.scale === 0) return FixedDecimal.ONE;
     return new FixedDecimal(-this.coeff, this.scale);
   }
 
@@ -271,6 +375,11 @@ export class FixedDecimal {
    */
   compare(other: DecimalInput): -1 | 0 | 1 {
     const b = FixedDecimal.of(other);
+    if (this === b) return 0;
+    if (this.coeff === 0n) return b.coeff === 0n ? 0 : b.coeff > 0n ? -1 : 1;
+    if (b.coeff === 0n) return this.coeff > 0n ? 1 : -1;
+    if (this.coeff < 0n && b.coeff > 0n) return -1;
+    if (this.coeff > 0n && b.coeff < 0n) return 1;
     const [ca, cb] = align(this, b);
     if (ca < cb) return -1;
     if (ca > cb) return 1;
@@ -366,6 +475,7 @@ export class FixedDecimal {
       scale,
       mode = RoundingMode.HALF_UP,
       thousandsSeparator = ',',
+      decimalSeparator = '.',
       prefix = '',
       suffix = '',
     } = options;
@@ -375,10 +485,9 @@ export class FixedDecimal {
     const unsigned = isNeg ? raw.slice(1) : raw;
     const dotIdx = unsigned.indexOf('.');
     const intPart = dotIdx === -1 ? unsigned : unsigned.slice(0, dotIdx);
-    const fracPart = dotIdx === -1 ? '' : unsigned.slice(dotIdx);
-    const groupedInt = thousandsSeparator
-      ? intPart.replace(/\B(?=(\d{3})+(?!\d))/g, thousandsSeparator)
-      : intPart;
+    const fracDigits = dotIdx === -1 ? '' : unsigned.slice(dotIdx + 1);
+    const fracPart = fracDigits ? `${decimalSeparator}${fracDigits}` : '';
+    const groupedInt = groupThousands(intPart, thousandsSeparator);
 
     return `${isNeg ? '-' : ''}${prefix}${groupedInt}${fracPart}${suffix}`;
   }

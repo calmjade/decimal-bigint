@@ -1,15 +1,19 @@
 import { RoundingMode } from './types.js';
 
+export const MAX_ABS_SCALE = 10_000;
+
 const POW10_CACHE: readonly bigint[] = Array.from({ length: 37 }, (_, i) => 10n ** BigInt(i));
 const CHUNK_POW10 = 10_000_000n;
 const CHUNK_DIGITS = 7;
 
 /**
- * Returns `10^exp` as a `bigint` for non-negative integer `exp`.
+ * Returns `10^exp` as a `bigint` for non-negative integer `exp` within `MAX_ABS_SCALE`.
  */
 export function pow10(exp: number): bigint {
-  if (!Number.isInteger(exp) || exp < 0) {
-    throw new RangeError(`Expected non-negative integer exponent, got ${exp}`);
+  if (!Number.isInteger(exp) || exp < 0 || exp > MAX_ABS_SCALE) {
+    throw new RangeError(
+      `Expected non-negative integer exponent <= ${MAX_ABS_SCALE}, got ${exp}`,
+    );
   }
   const cached = POW10_CACHE[exp];
   return cached !== undefined ? cached : 10n ** BigInt(exp);
@@ -25,10 +29,16 @@ export function canonicalize(
   coeff: bigint,
   scale: number,
 ): { coeff: bigint; scale: number } {
+  if (!Number.isInteger(scale)) {
+    throw new RangeError(`Expected integer scale, got ${scale}`);
+  }
   if (coeff === 0n) {
     return { coeff: 0n, scale: 0 };
   }
   if (scale < 0) {
+    if (-scale > MAX_ABS_SCALE) {
+      throw new RangeError(`Scale out of supported range (${scale})`);
+    }
     return { coeff: coeff * pow10(-scale), scale: 0 };
   }
   let c = coeff;
@@ -40,6 +50,9 @@ export function canonicalize(
   while (s > 0 && c % 10n === 0n) {
     c /= 10n;
     s -= 1;
+  }
+  if (s > MAX_ABS_SCALE) {
+    throw new RangeError(`Scale out of supported range (${s})`);
   }
   return { coeff: c, scale: s };
 }
@@ -73,12 +86,16 @@ export function roundDiv(num: bigint, den: bigint, mode: RoundingMode): bigint {
       return isNeg ? q - 1n : q;
     case RoundingMode.HALF_UP:
       return absR * 2n >= den ? q + step : q;
+    case RoundingMode.HALF_DOWN:
+      return absR * 2n > den ? q + step : q;
     case RoundingMode.HALF_EVEN: {
       const doubled = absR * 2n;
       if (doubled > den) return q + step;
       if (doubled < den) return q;
       return q % 2n !== 0n ? q + step : q;
     }
+    case RoundingMode.UNNECESSARY:
+      throw new RangeError('Rounding necessary');
     default:
       throw new RangeError(`Unsupported rounding mode: ${String(mode)}`);
   }
